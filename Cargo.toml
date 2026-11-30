@@ -54,7 +54,7 @@ clap = { version = "4", features = ["derive"] }
 trql-client = { version = "0.32", default-features = false, features = ["https"] }
 getrandom = "0.4"
 # The landing page's sign-in link as a QR code. SVG only, as the VTC's.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 reqwest = { version = "0.13", features = ["json"] }
 serde_ignored = "0.1"
 serde = { version = "1", features = ["derive"] }
