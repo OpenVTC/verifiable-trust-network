@@ -19,6 +19,24 @@ use vti_common::store::KeyspaceHandle;
 use vti_trust_task_server::accepted::FALLBACK_RETENTION_SECS;
 use vti_trust_task_server::{Acceptance, AcceptedIdStore, AcceptedIdsError, Claim, ClaimSettle};
 
+/// The longest document `id` this network will record, in bytes.
+///
+/// The framework lets an `id` be any globally unique string (Trust Tasks SPEC §4.2.1: a UUID
+/// is RECOMMENDED; a DID URL, a URN or a content address is permitted), and the record keys
+/// the store by it. 256 bytes holds every one of those forms with room to spare, and keeps an
+/// attacker-chosen key far inside the store's own key limit.
+pub const MAX_DOCUMENT_ID_LEN: usize = 256;
+
+/// Is `id` usable as a document identifier, and so as a key of the accepted-id record?
+///
+/// Non-empty (the store refuses an empty key by panicking, which poisons it), at most
+/// [`MAX_DOCUMENT_ID_LEN`] bytes, and printable ASCII with no whitespace: every form the
+/// specification names — `urn:uuid:…`, a DID URL, a URN, a multibase content address — is
+/// written in that set, and nothing outside it has a reason to be in a record key.
+pub fn is_acceptable_document_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_DOCUMENT_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// One accepted document.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +92,18 @@ impl AcceptedIdStore for StoreAcceptedIds {
         retain_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Acceptance, AcceptedIdsError> {
+        // Second line of defence: the spine's `before_proof` hook already refused this
+        // document with a 400. A key the store cannot hold must never reach it, whatever
+        // path got here.
+        if !is_acceptable_document_id(&doc.id) {
+            tracing::warn!(
+                id_len = doc.id.len(),
+                "refusing to record a document whose id is not a usable key"
+            );
+            return Err(AcceptedIdsError::NotDigestible(
+                "the document id is not acceptable".into(),
+            ));
+        }
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?
             .as_str()
@@ -153,5 +183,52 @@ impl ClaimSettle for StoreClaim {
         {
             tracing::error!(id = %self.id, error = %e, "releasing a document id");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_ids_are_held_to_a_usable_key() {
+        assert!(is_acceptable_document_id(
+            "urn:uuid:3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        ));
+        assert!(is_acceptable_document_id("did:example:abc#task-1"));
+        assert!(is_acceptable_document_id(&"x".repeat(MAX_DOCUMENT_ID_LEN)));
+
+        assert!(!is_acceptable_document_id(""));
+        assert!(!is_acceptable_document_id(" "));
+        assert!(!is_acceptable_document_id("urn:uuid:a b"));
+        assert!(!is_acceptable_document_id("urn:uuid:\n"));
+        assert!(!is_acceptable_document_id("urn:uuid:é"));
+        assert!(!is_acceptable_document_id(
+            &"x".repeat(MAX_DOCUMENT_ID_LEN + 1)
+        ));
+    }
+
+    /// The claim refuses an empty id itself, without handing it to the store: an empty
+    /// key panics the store and poisons it. The store answers afterwards.
+    #[tokio::test]
+    async fn claim_refuses_an_empty_id_without_touching_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::VtnStore::open(dir.path()).unwrap();
+        let ids = StoreAcceptedIds::new(store.accepted_ids().clone());
+        let doc: TrustTask<Value> = serde_json::from_value(serde_json::json!({
+            "id": "",
+            "type": "https://trusttasks.org/spec/vtn/directory/search/0.1",
+            "issuedAt": Utc::now(),
+            "payload": {}
+        }))
+        .unwrap();
+
+        let refused = ids.claim(&doc, None, Utc::now()).await;
+        assert!(
+            matches!(refused, Err(AcceptedIdsError::NotDigestible(_))),
+            "got {:?}",
+            refused.map(|_| ())
+        );
+        store.ping().await.expect("the store is still writable");
     }
 }

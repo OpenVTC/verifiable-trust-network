@@ -1037,3 +1037,66 @@ async fn room_passes_follow_group_evidence_through_member_networks() {
         "vtn/rooms/pass:chainInvalid"
     );
 }
+
+/// SEC-4254: anyone can sign a VMC for a group of their own making, and its
+/// `credentialStatus` names a URL the network would fetch. Evidence that does not reach a
+/// group registered here is refused before any status list is fetched, so the room pass is
+/// not a way to make the network send requests to an address of the caller's choosing.
+#[tokio::test]
+async fn an_unregistered_group_is_refused_before_its_status_list_is_fetched() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let room = vtn_service::rooms::RoomDef {
+        id: "pandemic".into(),
+        name: "Pandemic Response".into(),
+        role: "admins".into(),
+        description: None,
+        url: None,
+        pass_minutes: 30,
+    };
+    let whn = live_with("WHN", false, Visibility::Public, vec![room]).await;
+
+    // Stands in for an internal service: counts every connection made to it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let fake_group = Identity::generate();
+    let person = Identity::generate();
+    let mut vmc = dtg_credentials::DTGCredential::new_vmc(
+        fake_group.did().to_string(),
+        dtg_credentials::IssuerScope::Public,
+        person.did().to_string(),
+        Utc::now() - Duration::seconds(5),
+        Some(Utc::now() + Duration::days(1)),
+        false,
+    )
+    .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()))
+    .with_credential_status(credential_status(&format!("http://{addr}/internal"), 0));
+    fake_group.sign_credential(&mut vmc).await.unwrap();
+    let vmc = serde_json::to_value(vmc).unwrap();
+
+    let refused = ask_pass(&whn, &person, vmc, vec![]).await;
+    let message = match &refused {
+        Err(e) => e.to_string(),
+        Ok(v) => panic!("expected a refusal, got {v}"),
+    };
+    assert_eq!(code(refused), "vtn/rooms/pass:notEligible");
+    assert!(
+        !message.contains(&addr.port().to_string()),
+        "the refusal names nothing about the status URL: {message}"
+    );
+    // Give a stray fetch time to land before counting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no status list is fetched for evidence that reaches no registered group"
+    );
+}
