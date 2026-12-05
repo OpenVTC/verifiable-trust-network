@@ -899,6 +899,72 @@ async fn an_unknown_task_is_refused_by_type() {
     assert_eq!(whn.send(&doc).await.code(), "unsupportedType");
 }
 
+/// SEC-4254: one unsigned document with `"id": ""` used to reach the accepted-id record,
+/// where an empty key panics the store and poisons it — every later request 503, and the
+/// service would not restart. An id the record cannot hold is now refused with a 400 before
+/// the proof or the record is consulted, and the network keeps serving.
+#[tokio::test]
+async fn a_document_with_an_unusable_id_is_refused_and_the_network_keeps_serving() {
+    let whn = network("WHN").await;
+    let search = |id: Value| {
+        let mut doc = request_document(
+            None,
+            &whn.did(),
+            &serde_json::from_value::<search::Payload>(json!({})).unwrap(),
+        )
+        .unwrap();
+        doc["id"] = id;
+        doc
+    };
+
+    for bad in [
+        json!(""),
+        json!(" "),
+        json!("urn:uuid:has space"),
+        json!("x".repeat(vtn_service::tasks::accepted::MAX_DOCUMENT_ID_LEN + 1)),
+        json!("urn:uuid:\u{0}"),
+    ] {
+        let (status, code, _) = whn.send(&search(bad.clone())).await.refusal();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "id {bad}");
+        assert_eq!(code, "malformedRequest", "id {bad}");
+    }
+
+    // The store is untouched: Trust Tasks still answer, and readiness, which writes and
+    // reads the store, is still green.
+    for _ in 0..2 {
+        let fresh = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+        whn.send(&search(fresh)).await.ok();
+    }
+    let longest = json!("x".repeat(vtn_service::tasks::accepted::MAX_DOCUMENT_ID_LEN));
+    whn.send(&search(longest)).await.ok();
+    let (status, ready) = whn.get("/health/ready").await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+
+    // And the store reopens: nothing poisoned was journalled for replay.
+    let TestNetwork {
+        _dir: dir,
+        config,
+        state,
+        app,
+        ..
+    } = whn;
+    drop((state, app));
+    let reopened = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
+        .await
+        .expect("the store reopens");
+    let res = router(reopened)
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "and is writable");
+    drop(dir);
+}
+
 #[tokio::test]
 async fn health_and_readiness_answer_without_a_signature() {
     // An admins-only directory: neither probe is gated by it.

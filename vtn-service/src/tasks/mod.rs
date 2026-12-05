@@ -112,6 +112,10 @@ impl SpineHooks for VtnTasks {
         Some(self.state.network.did().to_string())
     }
 
+    /// The document `id` keys the accepted-id record, so one the store cannot hold is
+    /// refused here, before the proof and before the record is claimed: an unsigned
+    /// document reaches the claim, and an empty key panics the store (SEC-4254).
+    ///
     /// `auth/oob/*` is signed by keys made for the exchange: an Ed25519 `did:key`, decided
     /// from the identifier before any proof is read (T21).
     async fn before_proof(
@@ -119,6 +123,23 @@ impl SpineHooks for VtnTasks {
         doc: &TrustTask<Value>,
         type_uri: &str,
     ) -> Option<TrustTaskOutcome> {
+        if !accepted::is_acceptable_document_id(&doc.id) {
+            tracing::info!(
+                type_uri,
+                id_len = doc.id.len(),
+                "document refused: its id is empty, too long or not printable ASCII"
+            );
+            return Some(reject_with(
+                doc,
+                RejectReason::MalformedRequest {
+                    reason: format!(
+                        "the document id must be 1 to {} printable ASCII characters with no \
+                         whitespace",
+                        accepted::MAX_DOCUMENT_ID_LEN
+                    ),
+                },
+            ));
+        }
         vti_oob_server::precheck(doc, type_uri)
     }
 }
