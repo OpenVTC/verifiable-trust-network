@@ -19,23 +19,11 @@ use vti_common::store::KeyspaceHandle;
 use vti_trust_task_server::accepted::FALLBACK_RETENTION_SECS;
 use vti_trust_task_server::{Acceptance, AcceptedIdStore, AcceptedIdsError, Claim, ClaimSettle};
 
-/// The longest document `id` this network will record, in bytes.
-///
-/// The framework lets an `id` be any globally unique string (Trust Tasks SPEC §4.2.1: a UUID
-/// is RECOMMENDED; a DID URL, a URN or a content address is permitted), and the record keys
-/// the store by it. 256 bytes holds every one of those forms with room to spare, and keeps an
-/// attacker-chosen key far inside the store's own key limit.
-pub const MAX_DOCUMENT_ID_LEN: usize = 256;
-
-/// Is `id` usable as a document identifier, and so as a key of the accepted-id record?
-///
-/// Non-empty (the store refuses an empty key by panicking, which poisons it), at most
-/// [`MAX_DOCUMENT_ID_LEN`] bytes, and printable ASCII with no whitespace: every form the
-/// specification names — `urn:uuid:…`, a DID URL, a URN, a multibase content address — is
-/// written in that set, and nothing outside it has a reason to be in a record key.
-pub fn is_acceptable_document_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_DOCUMENT_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
-}
+/// The document-id rule (SEC-4254): non-empty, at most [`MAX_DOCUMENT_ID_LEN`] (256) bytes,
+/// printable ASCII with no whitespace. VTI's own, shared with the spine, which applies it to
+/// every document it parses before any hook or store sees it; [`StoreAcceptedIds::claim`]
+/// applies it again, because this store is the network's own and an empty key panics it.
+pub use vti_common::trust_task::acceptance::{MAX_DOCUMENT_ID_LEN, is_acceptable_document_id};
 
 /// One accepted document.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -190,22 +178,37 @@ impl ClaimSettle for StoreClaim {
 mod tests {
     use super::*;
 
+    /// The rule VTN held before it was VTI's: 1 to 256 bytes, every byte 0x21..=0x7E. Pinned
+    /// here at its edges, so an upstream change to the shared rule fails this network's build
+    /// instead of loosening what it records.
     #[test]
     fn document_ids_are_held_to_a_usable_key() {
+        assert_eq!(MAX_DOCUMENT_ID_LEN, 256);
         assert!(is_acceptable_document_id(
             "urn:uuid:3fa85f64-5717-4562-b3fc-2c963f66afa6"
         ));
         assert!(is_acceptable_document_id("did:example:abc#task-1"));
-        assert!(is_acceptable_document_id(&"x".repeat(MAX_DOCUMENT_ID_LEN)));
+        assert!(is_acceptable_document_id("!"));
+        assert!(is_acceptable_document_id("~"));
+        assert!(is_acceptable_document_id(&"x".repeat(256)));
 
         assert!(!is_acceptable_document_id(""));
         assert!(!is_acceptable_document_id(" "));
         assert!(!is_acceptable_document_id("urn:uuid:a b"));
         assert!(!is_acceptable_document_id("urn:uuid:\n"));
+        assert!(!is_acceptable_document_id("urn:uuid:\u{7f}"));
+        assert!(!is_acceptable_document_id("urn:uuid:\u{0}"));
         assert!(!is_acceptable_document_id("urn:uuid:é"));
-        assert!(!is_acceptable_document_id(
-            &"x".repeat(MAX_DOCUMENT_ID_LEN + 1)
-        ));
+        assert!(!is_acceptable_document_id(&"x".repeat(257)));
+
+        for b in 0u8..=0x7f {
+            let id = format!("a{}", b as char);
+            assert_eq!(
+                is_acceptable_document_id(&id),
+                (0x21..=0x7e).contains(&b),
+                "byte {b:#04x}"
+            );
+        }
     }
 
     /// The claim refuses an empty id itself, without handing it to the store: an empty
