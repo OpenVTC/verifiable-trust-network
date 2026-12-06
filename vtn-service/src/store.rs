@@ -315,7 +315,8 @@ impl VtnStore {
     }
 
     /// The accepted-document-id record (`crate::tasks::accepted`). Its keys are document ids,
-    /// held to [`crate::tasks::accepted::is_acceptable_document_id`] before they get here.
+    /// held to [`crate::tasks::accepted::is_acceptable_document_id`] (VTI's rule, applied by the
+    /// spine and again by the claim) before they get here.
     pub fn accepted_ids(&self) -> &KeyspaceHandle {
         &self.accepted_ids
     }
