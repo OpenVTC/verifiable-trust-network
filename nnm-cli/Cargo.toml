@@ -17,6 +17,12 @@ path = "src/lib.rs"
 name = "nnm"
 path = "src/main.rs"
 
+[features]
+# The admin key lives in the OS credential store (Keychain, Credential Manager, DBus Secret
+# Service). Without it, only the explicit plaintext opt-in (`--plaintext-admin-key`) works.
+default = ["keyring"]
+keyring = ["vta-sdk/keyring", "vti-secrets/keyring"]
+
 [dependencies]
 vti-vtn = { workspace = true }
 vti-specs-vtn = { workspace = true }
@@ -33,12 +39,16 @@ reqwest = { workspace = true }
 uuid = { workspace = true }
 # `nnm registry`: TRQP queries to the trust registry over its HTTPS binding.
 trql-client = { workspace = true }
+# The admin key's store: `vti-secrets`' keyring entry, and `vta-sdk`'s platform-store setup
+# and `VTI_SECURE_STORE` override, as PNM and CNM use them.
+vti-secrets = { workspace = true }
+vta-sdk = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 vtn-service = { path = "../vtn-service" }
-vta-sdk = { workspace = true }
+vti-common = { workspace = true }
 axum = { workspace = true }
 rcgen = "0.14"
 rustls = "0.23"

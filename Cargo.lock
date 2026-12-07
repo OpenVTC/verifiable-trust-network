@@ -4311,6 +4311,8 @@ dependencies = [
  "trust-tasks-rs 0.44.9",
  "uuid",
  "vta-sdk",
+ "vti-common",
+ "vti-secrets",
  "vti-specs-vtn",
  "vti-vtn",
  "vtn-service",

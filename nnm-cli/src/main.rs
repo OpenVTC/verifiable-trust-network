@@ -18,7 +18,7 @@ use vti_vtn::VtnClient;
 use vti_vtn::identity::Identity;
 use vti_vtn::resolve::VmKeyResolver;
 
-use crate::profile::{AdminKey, NetworkRef, Profile};
+use crate::profile::{KeyStore, NetworkRef, NewAdminKey, Profile};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +36,11 @@ struct Cli {
     /// A DID resolver to verify the network's answers through. Default: resolve directly.
     #[arg(long, global = true)]
     resolver_url: Option<String>,
+    /// Keep the admin key in the profile file in PLAINTEXT instead of the OS credential
+    /// store, for a host that has none. Anyone who can read the file can then act as the
+    /// administrator; every use prints a warning. `VTI_SECURE_STORE=file` does the same.
+    #[arg(long, global = true)]
+    plaintext_admin_key: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -328,6 +333,15 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let path = cli.profile.clone().unwrap_or_else(profile::default_path);
     let mut profile = Profile::load(&path)?;
+    // `nnm verify` needs no admin key, so it opens no credential store.
+    let store = if matches!(cli.command, Command::Verify { .. }) {
+        None
+    } else {
+        let store = KeyStore::from_environment(cli.plaintext_admin_key)?;
+        // A key an older nnm left in the file goes into the keyring before anything else.
+        profile.migrate_plaintext_key(&store, &path).await?;
+        Some(store)
+    };
 
     match cli.command {
         Command::Verify {
@@ -357,12 +371,14 @@ async fn main() -> anyhow::Result<()> {
             }
             std::process::exit(report.verdict.exit_code());
         }
-        Command::Keys(cmd) => keys(cmd, &mut profile, &path),
+        Command::Keys(cmd) => keys(cmd, &mut profile, &path, store.as_ref()).await,
         Command::Networks(cmd) => networks(cmd, &mut profile, &path).await,
         command => {
             admin_command(
                 command,
                 &profile,
+                &path,
+                store.as_ref(),
                 cli.network.as_deref(),
                 cli.resolver_url.as_deref(),
             )
@@ -371,7 +387,13 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-fn keys(cmd: KeysCommand, profile: &mut Profile, path: &std::path::Path) -> anyhow::Result<()> {
+async fn keys(
+    cmd: KeysCommand,
+    profile: &mut Profile,
+    path: &std::path::Path,
+    store: Option<&KeyStore>,
+) -> anyhow::Result<()> {
+    let store = store.context("no key store")?;
     let replace = |force: bool, profile: &Profile| -> anyhow::Result<()> {
         if profile.admin.is_some() && !force {
             anyhow::bail!(
@@ -388,13 +410,14 @@ fn keys(cmd: KeysCommand, profile: &mut Profile, path: &std::path::Path) -> anyh
     match cmd {
         KeysCommand::Generate { force } => {
             replace(force, profile)?;
-            let key = AdminKey::generate()?;
-            println!("{}", key.did);
+            let key = NewAdminKey::generate()?;
+            let did = key.did.clone();
+            profile.set_admin(key, store, path).await?;
+            println!("{did}");
             eprintln!(
                 "Add this DID to the network's `admins` (vtn.toml, or the setup file's `admins`)."
             );
-            profile.admin = Some(key);
-            profile.save(path)
+            Ok(())
         }
         KeysCommand::Import {
             did,
@@ -403,15 +426,16 @@ fn keys(cmd: KeysCommand, profile: &mut Profile, path: &std::path::Path) -> anyh
             force,
         } => {
             replace(force, profile)?;
-            let key = AdminKey {
+            let key = NewAdminKey {
                 did,
                 key_id,
                 private_key_multibase,
             };
-            key.identity()?; // refuse a key that does not belong to the DID
-            println!("{}", key.did);
-            profile.admin = Some(key);
-            profile.save(path)
+            let did = key.did.clone();
+            // Refuses a key that does not belong to the DID.
+            profile.set_admin(key, store, path).await?;
+            println!("{did}");
+            Ok(())
         }
         KeysCommand::Show => {
             println!("{}", profile.admin()?.did);
@@ -613,6 +637,8 @@ async fn network_at(url: &str, expected: Option<String>) -> anyhow::Result<Strin
 async fn admin_command(
     command: Command,
     profile: &Profile,
+    path: &std::path::Path,
+    store: Option<&KeyStore>,
     network: Option<&str>,
     resolver_url: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -635,7 +661,9 @@ async fn admin_command(
 
     let nnm = Nnm {
         client,
-        admin: profile.admin()?.identity()?,
+        admin: profile
+            .admin_identity(store.context("no key store")?, path)
+            .await?,
         network: net.did.clone(),
     };
 
