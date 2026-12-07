@@ -181,6 +181,15 @@ impl SetupInputs {
         {
             errors.push(format!("messaging.mediator_did: {e}"));
         }
+        if matches!(self.secrets.backend, Some(SecretBackend::Plaintext))
+            && !self.secrets.allow_plaintext
+        {
+            errors.push(
+                "secrets.backend = \"plaintext\" keeps the identity's keys in a cleartext file; \
+                 choose a protected backend, or set secrets.allow_plaintext = true to accept that"
+                    .into(),
+            );
+        }
         if matches!(self.secrets.backend, Some(SecretBackend::ConfigSeed)) {
             errors.push(
                 "secrets.backend = \"config_seed\" would keep the identity's keys in vtn.toml"
@@ -289,6 +298,10 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
              them; point [secrets] at an empty entry."
         );
     }
+    let cleartext = store.holds_secret_in_cleartext();
+    if cleartext {
+        eprintln!("{}", plaintext_setup_warning(&data_dir));
+    }
 
     eprintln!(
         "Provisioning the network identity from {} (template {}) ...",
@@ -382,7 +395,24 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
         "Then add it to the NNM (its key must be one of `admins`): nnm networks add <name> {}",
         inputs.base_url
     );
+    if cleartext {
+        // Again at the end, where the operator is reading; `vtn serve` repeats it at every
+        // boot.
+        eprintln!("{}", plaintext_setup_warning(&data_dir));
+    }
     Ok(())
+}
+
+/// Printed by `vtn setup` when the chosen `[secrets]` store keeps the keys in cleartext.
+fn plaintext_setup_warning(data_dir: &std::path::Path) -> String {
+    format!(
+        "WARNING: [secrets] backend = \"plaintext\": the network identity's private keys will \
+         be written in PLAINTEXT under {}. Anyone who can read that directory, or a backup of \
+         it, can sign as this network. Use it only where the filesystem itself is the trust \
+         boundary; otherwise choose keyring, encrypted_file, aws, gcp, azure, vault or k8s. \
+         `vtn serve` logs this warning at every boot.",
+        data_dir.display()
+    )
 }
 
 async fn provision(
@@ -475,6 +505,7 @@ mod tests {
 
         [secrets]
         backend = "plaintext"
+        allow_plaintext = true
 
         [network]
         name = "World Health Network"
@@ -498,6 +529,17 @@ mod tests {
             ask.admin_template.is_none(),
             "no VTA credential reaches the VTN"
         );
+    }
+
+    #[test]
+    fn a_plaintext_store_needs_the_explicit_opt_in() {
+        let raw = SETUP.replace("allow_plaintext = true\n", "");
+        let err = SetupInputs::from_toml_str(&raw).unwrap_err().to_string();
+        assert!(err.contains("allow_plaintext"), "{err}");
+        // With it, setup proceeds; it warns instead (`run_from_file`, and every boot).
+        SetupInputs::from_toml_str(SETUP).unwrap();
+        let warning = plaintext_setup_warning(std::path::Path::new("/srv/vtn"));
+        assert!(warning.contains("PLAINTEXT") && warning.contains("/srv/vtn"));
     }
 
     #[test]

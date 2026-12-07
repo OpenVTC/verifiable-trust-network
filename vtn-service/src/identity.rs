@@ -7,6 +7,10 @@
 //! `vti-voting-service` and `vti-witness`.
 //!
 //! **Development:** with no `[identity]`, a `did:key` from a seed under `data_dir`.
+//!
+//! Either way, keys held in cleartext on disk (`[secrets] backend = "plaintext"`, which also
+//! needs `allow_plaintext = true`, or the development seed) are logged as a warning at every
+//! boot, as the VTA and VTC do.
 
 use std::path::Path;
 
@@ -29,6 +33,9 @@ pub async fn load(config: &Config) -> anyhow::Result<Identity> {
                 .context("[identity] needs a [secrets] store")?;
             let store = vti_secrets::create_seed_store(secrets, &config.data_dir)
                 .map_err(|e| anyhow::anyhow!("open the secret store: {e}"))?;
+            if let Some(warning) = cleartext_keys_warning(&provisioned.did, &*store) {
+                tracing::warn!("{warning}");
+            }
             let bundle = load_keys(&*store).await?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "{} has no keys in the configured secret store; run `vtn setup --from`",
@@ -44,8 +51,36 @@ pub async fn load(config: &Config) -> anyhow::Result<Identity> {
             }
             from_bundle(&bundle)
         }
-        None => load_dev_seed(&config.seed_path()),
+        None => {
+            let identity = load_dev_seed(&config.seed_path())?;
+            tracing::warn!("{}", dev_seed_warning(identity.did(), &config.seed_path()));
+            Ok(identity)
+        }
     }
+}
+
+/// The warning for a provisioned identity whose keys are in a store that holds them in
+/// cleartext (`backend = "plaintext"`), or `None`.
+pub fn cleartext_keys_warning(did: &str, store: &dyn SeedStore) -> Option<String> {
+    store.holds_secret_in_cleartext().then(|| {
+        format!(
+            "SECURITY: the network identity {did}'s private keys are stored in PLAINTEXT \
+             ([secrets] backend = \"plaintext\"). Anyone who can read the data directory, or a \
+             backup of it, can sign as this network. Move them to a protected backend \
+             (keyring, encrypted_file, aws, gcp, azure, vault or k8s) by provisioning again \
+             with `vtn setup --from` into an empty store of that backend."
+        )
+    })
+}
+
+/// The warning for the development identity, whose seed is a cleartext file.
+pub fn dev_seed_warning(did: &str, path: &Path) -> String {
+    format!(
+        "SECURITY: this network runs on a DEVELOPMENT identity ({did}) whose seed is a \
+         PLAINTEXT file ({}). Anyone who can read it can sign as this network. Provision a \
+         production identity with `vtn setup`.",
+        path.display()
+    )
 }
 
 /// The network's identity from its provisioned keys: the Ed25519 assertion key.
@@ -161,3 +196,42 @@ pub fn bundle_from_material(material: &DidKeyMaterialV2) -> DidSecretsBundle {
 /// is) over the network, accepting a key only if the DID document authorises it for the
 /// proof's purpose (VTI-KEY-022). The resolver the VTC and the NNM verify with too.
 pub use vti_vtn::resolve::VmKeyResolver as VtaKeyResolver;
+
+#[cfg(test)]
+mod cleartext_tests {
+    use super::*;
+    use vti_common::error::AppError;
+
+    type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+    /// Any backend that does not report its secret as cleartext (keyring, KMS, ...).
+    struct Protected;
+
+    impl SeedStore for Protected {
+        fn get(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn set(&self, _: &[u8]) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The boot warning follows the store, not the config: a cleartext store is named, a
+    /// protected one is not.
+    #[test]
+    fn a_cleartext_store_is_warned_about_at_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let plaintext = vti_secrets::seed_store::PlaintextSeedStore::new(dir.path());
+        let warning = cleartext_keys_warning("did:webvh:Qm:net.example", &plaintext)
+            .expect("a plaintext store must be warned about");
+        assert!(warning.contains("PLAINTEXT") && warning.contains("did:webvh:Qm:net.example"));
+
+        assert!(cleartext_keys_warning("did:webvh:Qm:net.example", &Protected).is_none());
+    }
+
+    #[test]
+    fn the_development_seed_is_warned_about() {
+        let warning = dev_seed_warning("did:key:z6Mk", Path::new("/srv/vtn/seed"));
+        assert!(warning.contains("DEVELOPMENT") && warning.contains("/srv/vtn/seed"));
+    }
+}

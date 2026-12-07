@@ -16,7 +16,17 @@ nnm graph --out graph.json
 nnm audit
 ```
 
-The admin key is kept in `$NNM_HOME/profile.json` (default `~/.nnm/profile.json`), with
-owner-only permissions (assumption A11). Every command is a `vtn/*` Trust Task signed with
-it, addressed to the network DID recorded by `nnm networks add`; `nnm` refuses a service
+The admin key is kept in the OS credential store (macOS Keychain, Windows Credential
+Manager, or the Linux Secret Service), service `nnm-admin-key`, one entry per key id
+(assumption A11). `$NNM_HOME/profile.json` (default `~/.nnm/profile.json`, owner-only)
+records only the admin DID, its key id and the networks. A profile from an older `nnm` that
+still holds the key is moved into the credential store on the next run, and the key removed
+from the file; copies of the old file in backups or sync still hold it.
+
+A host with no credential store can keep the key in the profile file in plaintext, but only
+when asked: pass `--plaintext-admin-key` (or set `VTI_SECURE_STORE=file`, as for `pnm` and
+`cnm`). Every command that uses a key kept that way prints a warning. Without the opt-in, a
+host whose credential store cannot be opened gets an error, not a silent fallback.
+
+Every command is a `vtn/*` Trust Task signed with the admin key, addressed to the network DID recorded by `nnm networks add`; `nnm` refuses a service
 that answers as a different DID, and the network refuses a request addressed to another.

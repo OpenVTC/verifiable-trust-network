@@ -68,7 +68,7 @@ network's keys. Each backend except the two file ones is a build feature of `vtn
 |---|---|---|
 | `keyring` | default | macOS Keychain, Linux Secret Service (D-Bus), Windows Credential Manager. A headless Linux server usually has none: pick another backend there. |
 | `encrypted_file` | always | `[secrets.encrypted_file] kek = { source = "passphrase", file = "…" }` (or `systemd_creds`; `tpm` with `--features tpm`) |
-| `plaintext` | always | **Dev and test only.** Needs `allow_plaintext = true`; the seed is written in clear to `<data_dir>/seed.plaintext`. |
+| `plaintext` | always | **Dev and test only.** Needs `allow_plaintext = true` (`vtn setup` refuses it otherwise); the seed is written in clear to `<data_dir>/seed.plaintext`. `vtn setup` and every `vtn serve` boot log a warning while it is in use, as they do for the development `did:key` seed. |
 | `aws` | `aws-secrets` | AWS Secrets Manager (`aws_secret_name`, `aws_region`) |
 | `gcp` | `gcp-secrets` | GCP Secret Manager |
 | `azure` | `azure-secrets` | Azure Key Vault |
