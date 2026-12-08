@@ -983,6 +983,36 @@ async fn health_and_readiness_answer_without_a_signature() {
     );
 }
 
+/// VTN #51: a burst of concurrent readiness probes on a healthy network all answer 200.
+/// With one shared probe key, 126-297 of 600 concurrent probes used to answer 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_readiness_probes_all_answer_ready() {
+    let whn = network("WHN").await;
+    let probes: Vec<_> = (0..600)
+        .map(|_| {
+            let app = whn.app.clone();
+            tokio::spawn(async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/health/ready")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            })
+        })
+        .collect();
+    let mut not_ready = 0;
+    for p in probes {
+        if p.await.unwrap() != StatusCode::OK {
+            not_ready += 1;
+        }
+    }
+    assert_eq!(not_ready, 0, "{not_ready} of 600 probes answered not ready");
+}
+
 #[tokio::test]
 async fn landing_page_is_served_with_a_strict_policy() {
     let whn = network("WHN").await;
