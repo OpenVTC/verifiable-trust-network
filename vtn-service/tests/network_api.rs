@@ -107,6 +107,7 @@ fn test_config(dir: &std::path::Path, name: &str, admins: Vec<String>) -> Config
         messaging: None,
         registry: None,
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     }
 }
 
@@ -1105,6 +1106,14 @@ async fn every_task_is_served() {
 /// A network whose Trust Task door takes three requests per address, then one a minute, under
 /// a door-wide burst of `total_burst`; served as a socket serves it only when a test says so.
 async fn limited_network(total_burst: u32) -> (tempfile::TempDir, Router) {
+    limited_network_behind(total_burst, vec![]).await
+}
+
+/// [`limited_network`], reading `X-Forwarded-For` from peers in `trust_xff_cidrs`.
+async fn limited_network_behind(
+    total_burst: u32,
+    trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
+) -> (tempfile::TempDir, Router) {
     use std::num::{NonZeroU32, NonZeroU64};
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(dir.path(), "LIM", vec![]);
@@ -1114,6 +1123,7 @@ async fn limited_network(total_burst: u32) -> (tempfile::TempDir, Router) {
         total_per_sec: NonZeroU32::new(1).unwrap(),
         total_burst: NonZeroU32::new(total_burst).unwrap(),
     };
+    config.trust_xff_cidrs = trust_xff_cidrs;
     vtn_service::init_dev(&config).unwrap();
     let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
         .await
@@ -1262,4 +1272,77 @@ fn rate_limits_default_and_refuse_zero() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path(), "LIM", vec![]);
     assert!(!toml::to_string(&config).unwrap().contains("rate_limits"));
+}
+
+/// `POST /v1/trust-tasks` from `peer`, naming `forwarded` in `X-Forwarded-For`.
+async fn knock_via(app: &Router, peer: &str, forwarded: &str) -> StatusCode {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/trust-tasks")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", forwarded)
+        .body(Body::from("{}"))
+        .unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+/// `X-Forwarded-For` is read only from a peer inside `trust_xff_cidrs`: from a named proxy each
+/// client it forwards has its own budget; from any other peer the header is ignored and the
+/// peer is charged, whatever client it names.
+#[tokio::test]
+async fn the_trust_task_door_reads_x_forwarded_for_only_from_a_trusted_proxy() {
+    let (_dir, app) = limited_network_behind(1_000, vec!["10.0.0.0/8".parse().unwrap()]).await;
+
+    for _ in 0..3 {
+        assert_eq!(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.2").await,
+        StatusCode::BAD_REQUEST
+    );
+
+    for n in 1..=3 {
+        assert_eq!(
+            knock_via(&app, "192.0.2.9:4000", &format!("203.0.113.{n}")).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "192.0.2.9:4000", "203.0.113.200").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// `trust_xff_cidrs` is empty by default and not written out; a range covering every address is
+/// refused when the configuration is read.
+#[test]
+fn trusted_proxies_default_to_none_and_refuse_a_catch_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path(), "LIM", vec![]);
+    assert!(config.trust_xff_cidrs.is_empty());
+    let text = toml::to_string(&config).unwrap();
+    assert!(!text.contains("trust_xff_cidrs"));
+
+    let named: Config = toml::from_str(&format!(
+        "trust_xff_cidrs = [\"10.0.0.0/8\", \"::1/128\"]\n{text}"
+    ))
+    .unwrap();
+    assert_eq!(named.trust_xff_cidrs.len(), 2);
+    for catch_all in ["0.0.0.0/0", "::/0"] {
+        let err = toml::from_str::<Config>(&format!(
+            "trust_xff_cidrs = [\"10.0.0.0/8\", \"{catch_all}\"]\n{text}"
+        ))
+        .unwrap_err();
+        assert!(format!("{err}").contains("trust_xff_cidrs"), "{err}");
+    }
 }

@@ -72,6 +72,7 @@ async fn network_with_admins(
         secrets: None,
         messaging: None,
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
         registry,
     };
     config.validate().unwrap();

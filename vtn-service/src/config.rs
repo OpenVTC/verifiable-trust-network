@@ -19,6 +19,19 @@ pub struct Config {
     /// Address to listen on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// The reverse proxies in front of `listen` whose `X-Forwarded-For` the Trust Task door's
+    /// per-address limit reads (`crate::rate_limit`), as the VTA's and VTC's
+    /// `trust_xff_cidrs`. Empty by default: every request is charged to its TCP peer. The
+    /// header is read only when the TCP peer is inside one of these ranges, walked from the
+    /// right past every listed proxy. A range covering every address (`0.0.0.0/0`, `::/0`) is
+    /// refused at load. Name only proxies that overwrite or append to the header, never a
+    /// layer-4 forwarder.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "vti_common::rate_limit::deserialize_trusted_proxy_cidrs"
+    )]
+    pub trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
     /// Public base URL; status list URLs in issued credentials are built from it.
     pub base_url: String,
     /// Data directory for the store (and the development seed).
@@ -81,10 +94,8 @@ pub struct Config {
 /// across every client. Each value is at least 1, so neither limit can be turned off by
 /// configuration.
 ///
-/// The client is the TCP peer: the network reads no `X-Forwarded-For`. Behind a reverse proxy
-/// every client is charged to the proxy's address, so the per-address limit becomes one more
-/// limit on the whole door. Raise `address_burst` and lower `address_interval_ms` to suit, or
-/// limit per client at the proxy.
+/// The client is the TCP peer, unless that peer is a proxy named in
+/// [`Config::trust_xff_cidrs`], when it is the client the proxy's `X-Forwarded-For` names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitsConfig {

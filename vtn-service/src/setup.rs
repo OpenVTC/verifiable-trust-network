@@ -356,6 +356,7 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
         registry: inputs.trust_registry.clone(),
         messaging: inputs.messaging.clone(),
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     config.validate()?;
     if let Some(parent) = inputs

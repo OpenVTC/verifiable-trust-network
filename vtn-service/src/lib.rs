@@ -132,6 +132,10 @@ pub async fn build_state_with(
         registry: config.registry.clone(),
         registry_link: None,
         rate_limits: config.rate_limits.clone(),
+        client_addresses: vti_common::rate_limit::TrustedProxyKeyExtractor::new(
+            config.trust_xff_cidrs.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("trust_xff_cidrs: {e}"))?,
     })
 }
 

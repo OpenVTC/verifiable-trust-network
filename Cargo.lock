@@ -7559,6 +7559,7 @@ dependencies = [
  "clap",
  "dtg-credentials",
  "getrandom 0.4.3",
+ "ipnetwork",
  "qrcode",
  "rcgen",
  "reqwest",

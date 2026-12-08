@@ -14,10 +14,12 @@
 //!    the browser sign-in's connection context). Refused as the framework's retryable
 //!    `unavailable`, with `Retry-After`.
 //!
-//! The client address is the TCP peer's, an IPv6 client charged as its `/64`. No
-//! `X-Forwarded-For` is read, because the network has no trusted-proxy setting: behind a
-//! reverse proxy every client is charged to the proxy's address, as the sign-in's own
-//! per-address limits already are.
+//! The client address is the TCP peer's, an IPv6 client charged as its `/64` — unless the peer
+//! is a reverse proxy named in `trust_xff_cidrs`, when it is the client that proxy's
+//! `X-Forwarded-For` names ([`TrustedProxyKeyExtractor`], the rule the VTA and VTC key by).
+//! `X-Forwarded-For` from any other peer is ignored, and an unreadable chain from a named proxy
+//! is refused `400`. Behind a reverse proxy that is not named, every client is charged to the
+//! proxy's address, as the sign-in's own per-address limits are.
 //!
 //! A request with no peer address cannot be charged to anyone and is refused `403`, so the
 //! router must be served with `into_make_service_with_connect_info`. The `GET` routes are not
@@ -53,7 +55,7 @@ pub struct DoorLimiters {
 }
 
 impl DoorLimiters {
-    pub fn new(limits: &RateLimitsConfig) -> Self {
+    pub fn new(limits: &RateLimitsConfig, clients: TrustedProxyKeyExtractor) -> Self {
         let sweep = LimiterSweep::new();
         let address = KeyedRateLimiterState::per_period(
             Duration::from_millis(limits.address_interval_ms.get()),
@@ -67,9 +69,7 @@ impl DoorLimiters {
                 per_sec: limits.total_per_sec,
                 burst: limits.total_burst,
             })),
-            // No trusted proxy: the key is always the TCP peer.
-            clients: TrustedProxyKeyExtractor::new(Vec::new())
-                .expect("an empty trusted-proxy list is valid"),
+            clients,
             _sweep: sweep,
         }
     }

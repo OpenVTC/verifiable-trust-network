@@ -66,6 +66,7 @@ async fn network() -> Net {
         messaging: None,
         registry: None,
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     vtn_service::init_dev(&config).unwrap();
     let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))

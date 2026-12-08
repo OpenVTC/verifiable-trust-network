@@ -60,6 +60,9 @@ pub struct AppState {
     pub registry_link: Option<Arc<crate::registry::Link>>,
     /// The Trust Task door's rate limits ([`crate::rate_limit`]).
     pub rate_limits: crate::config::RateLimitsConfig,
+    /// Who a request on the Trust Task door is charged to: its TCP peer, or behind a proxy
+    /// named in `trust_xff_cidrs` the client that proxy names.
+    pub client_addresses: vti_common::rate_limit::TrustedProxyKeyExtractor,
 }
 
 /// The network's router. `POST /v1/trust-tasks` is held to `state.rate_limits`, charged per
@@ -77,7 +80,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/index", get(index))
         .route("/v1/credentials/{id}", get(credential))
         .with_state(state.clone());
-    let limiters = crate::rate_limit::DoorLimiters::new(&state.rate_limits);
+    let limiters =
+        crate::rate_limit::DoorLimiters::new(&state.rate_limits, state.client_addresses.clone());
     let tasks = Arc::new(VtnTasks::new(state));
     artifacts.merge(
         Router::new()

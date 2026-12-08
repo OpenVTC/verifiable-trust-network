@@ -72,6 +72,7 @@ async fn network_with(visibility: Visibility, relayed: Option<Arc<SessionRegistr
         secrets: None,
         messaging: None,
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
         registry: relayed
             .as_ref()
             .map(|r| vtn_service::config::RegistryConfig {
