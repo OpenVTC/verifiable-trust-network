@@ -15,6 +15,8 @@
 //! | `oob` | `oob_req:<request id>`, `delegation:<browser key>` | `auth/oob` sign-in requests and the delegations `redeem` arms (`vti_oob_server`) |
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -53,13 +55,22 @@ pub struct VtnStore {
     accepted_ids: KeyspaceHandle,
     oob: KeyspaceHandle,
     registry: KeyspaceHandle,
+    /// The last readiness answer and when it was taken; see [`VtnStore::ready`].
+    readiness: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
 }
 
 const NEXT_INDEX: &str = "next";
 
-/// The `status` key the readiness probe writes and reads back. Nothing iterates `status`,
-/// so the probe's value sits beside the lists without being mistaken for one.
-const READY_PROBE: &str = "ready-probe";
+/// The prefix of the `status` keys the readiness probe writes, reads back and removes. Each
+/// probe takes its own key (`ready-probe:<uuid>`), so concurrent probes never read each
+/// other's value (VTN #51). Nothing iterates `status`, so a key left behind by a probe that
+/// failed midway sits beside the lists without being mistaken for one.
+const READY_PROBE_PREFIX: &str = "ready-probe:";
+
+/// How long one readiness answer is reused. `/health/ready` is unauthenticated and each
+/// fresh answer writes to the store, so a flood of probes is answered from this cache and
+/// causes at most one store write per window, not one per request.
+pub const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// The longest key this service will hand the store, in bytes.
 ///
@@ -103,23 +114,53 @@ impl VtnStore {
             accepted_ids: store.keyspace("accepted_ids")?,
             oob: store.keyspace("oob")?,
             registry: store.keyspace("registry")?,
+            readiness: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
-    /// Readiness: the store's own health check, then a write and a read-back of a fresh
-    /// value. A read alone keeps succeeding on a store that a panic has poisoned for writes,
-    /// which is how one malformed request used to leave `/health/ready` green while every
-    /// Trust Task failed.
+    /// Readiness: the store's own health check, then a write, a read-back and a removal of
+    /// a fresh value under a key of the probe's own. A read alone keeps succeeding on a store
+    /// that a panic has poisoned for writes, which is how one malformed request used to leave
+    /// `/health/ready` green while every Trust Task failed.
+    ///
+    /// Always touches the store. `/health/ready` answers through [`Self::ready`], which
+    /// bounds how often this runs.
     pub async fn ping(&self) -> Result<(), AppError> {
         self.status.probe().await?;
         let nonce = uuid::Uuid::new_v4().to_string();
-        self.status.insert(READY_PROBE, &nonce).await?;
-        match self.status.get::<String>(READY_PROBE).await? {
-            Some(read) if read == nonce => Ok(()),
+        let key = format!("{READY_PROBE_PREFIX}{nonce}");
+        self.status.insert(key.as_str(), &nonce).await?;
+        let read = self.status.get::<String>(key.as_str()).await;
+        let removed = self.status.remove(key.as_str()).await;
+        match read? {
+            Some(read) if read == nonce => removed,
             _ => Err(AppError::Internal(
                 "readiness: the probe value did not read back".into(),
             )),
         }
+    }
+
+    /// Readiness as `/health/ready` reports it: [`Self::ping`], run by one caller at a time
+    /// and reused for [`READINESS_CACHE_TTL`]. Concurrent callers wait for the probe in
+    /// flight and share its answer, so an unauthenticated flood cannot turn the endpoint
+    /// into a store-write amplifier. A failure is logged once per fresh probe, not once per
+    /// request.
+    pub async fn ready(&self) -> bool {
+        let mut last = self.readiness.lock().await;
+        if let Some((at, ok)) = *last
+            && at.elapsed() < READINESS_CACHE_TTL
+        {
+            return ok;
+        }
+        let ok = match self.ping().await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "readiness: the store cannot be written and read back");
+                false
+            }
+        };
+        *last = Some((Instant::now(), ok));
+        ok
     }
 
     pub async fn entry(&self, did: &str) -> Result<Option<Entry>, AppError> {
@@ -370,5 +411,61 @@ mod tests {
         assert!(store.put_membership("", &1u8).await.is_err());
         assert!(store.entry("").await.is_err());
         store.ping().await.expect("the store is still writable");
+    }
+
+    /// VTN #51: concurrent probes on a healthy store all answer ready. With one shared
+    /// probe key, a probe could read back another's nonce and report the store broken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_probes_on_a_healthy_store_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VtnStore::open(dir.path()).unwrap();
+        let pings: Vec<_> = (0..600)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.ping().await })
+            })
+            .collect();
+        let readies: Vec<_> = (0..600)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.ready().await })
+            })
+            .collect();
+        let mut failed = 0;
+        for p in pings {
+            if p.await.unwrap().is_err() {
+                failed += 1;
+            }
+        }
+        for r in readies {
+            if !r.await.unwrap() {
+                failed += 1;
+            }
+        }
+        assert_eq!(
+            failed, 0,
+            "{failed} of 1200 probes reported a healthy store broken"
+        );
+        // Every probe removed its key.
+        let left = store
+            .status
+            .prefix_iter_raw(READY_PROBE_PREFIX.as_bytes().to_vec())
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{} probe keys left behind", left.len());
+    }
+
+    /// A burst of readiness requests is answered from one probe, not one store write each.
+    #[tokio::test]
+    async fn readiness_answers_a_burst_from_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VtnStore::open(dir.path()).unwrap();
+        assert!(store.ready().await);
+        let first = store.readiness.lock().await.expect("an answer is cached").0;
+        for _ in 0..100 {
+            assert!(store.ready().await);
+        }
+        let still = store.readiness.lock().await.expect("an answer is cached").0;
+        assert_eq!(first, still, "the burst reused the cached answer");
     }
 }

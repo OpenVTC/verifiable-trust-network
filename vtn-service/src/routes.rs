@@ -133,20 +133,19 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
     }))
 }
 
-/// `GET /health/ready`: readiness. 200 when the network can answer: its store reads (the
-/// identity is loaded before the service starts, or it does not start). 503 otherwise, with
-/// the cause in the log, not the answer.
+/// `GET /health/ready`: readiness. 200 when the network can answer: its store writes and
+/// reads back (the identity is loaded before the service starts, or it does not start). 503
+/// otherwise, with the cause in the log, not the answer. Unauthenticated, so the answer is
+/// shared by concurrent probes and reused for a second ([`crate::store::VtnStore::ready`]).
 async fn ready(State(s): State<AppState>) -> Response {
-    match s.network.store.ping().await {
-        Ok(()) => Json(json!({ "status": "ready", "checks": { "store": "ok" } })).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "readiness: the store cannot be read");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "unavailable", "checks": { "store": "failed" } })),
-            )
-                .into_response()
-        }
+    if s.network.store.ready().await {
+        Json(json!({ "status": "ready", "checks": { "store": "ok" } })).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unavailable", "checks": { "store": "failed" } })),
+        )
+            .into_response()
     }
 }
 
