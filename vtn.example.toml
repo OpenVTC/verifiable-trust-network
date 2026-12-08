@@ -2,6 +2,12 @@
 # A production network is provisioned on a VTA with `vtn setup` (see vtn-setup.example.toml),
 # which writes vtn.toml for you, with [identity] and [secrets].
 listen = "127.0.0.1:8400"
+# The reverse proxies in front of `listen`, by CIDR, whose X-Forwarded-For the per-address
+# limit on POST /v1/trust-tasks reads ([rate_limits]), as the VTA's and VTC's. None by default,
+# when every client behind a proxy shares the proxy's budget. Read only when the TCP peer is
+# inside a listed range; a range covering every address (0.0.0.0/0, ::/0) is refused. Never name
+# a layer-4 (TCP) forwarder.
+# trust_xff_cidrs = ["10.0.0.0/8"]
 # Public base URL; status-list URLs inside issued credentials are built from it.
 base_url = "http://127.0.0.1:8400"
 # Holds the store, the identity seed and the admin token (created by `vtn init`).
@@ -55,6 +61,16 @@ description = "Where each member wants network notices delivered"
 # [auth]
 # browser_key_hours = 8              # how long an approved page key may sign; at most 24
 # link_host = "link.trustoverip.org" # the trigger link's universal-link host
+
+# How many requests POST /v1/trust-tasks takes, refused before the body is read. Per client
+# address (the TCP peer, an IPv6 client's /64, or behind a proxy named in `trust_xff_cidrs`
+# the client it names): `429` with Retry-After. Then across every client: the retryable
+# `unavailable`. Each value is at least 1. These are the defaults.
+# [rate_limits]
+# address_burst = 120                # back to back from one address,
+# address_interval_ms = 250          #   then one per interval
+# total_per_sec = 200                # every client together: the flood backstop
+# total_burst = 400
 
 [relay]
 accept = true      # relay broadcasts from parent networks into this network's groups

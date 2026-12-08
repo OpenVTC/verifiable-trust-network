@@ -58,8 +58,16 @@ pub struct AppState {
     /// The running projection and the session it asks the registry over, once `vtn serve`
     /// has built them (`vtn/registry/*`).
     pub registry_link: Option<Arc<crate::registry::Link>>,
+    /// The Trust Task door's rate limits ([`crate::rate_limit`]).
+    pub rate_limits: crate::config::RateLimitsConfig,
+    /// Who a request on the Trust Task door is charged to: its TCP peer, or behind a proxy
+    /// named in `trust_xff_cidrs` the client that proxy names.
+    pub client_addresses: vti_common::rate_limit::TrustedProxyKeyExtractor,
 }
 
+/// The network's router. `POST /v1/trust-tasks` is held to `state.rate_limits`, charged per
+/// client address ([`crate::rate_limit`]): serve it with
+/// `into_make_service_with_connect_info::<SocketAddr>()`.
 pub fn router(state: AppState) -> Router {
     let artifacts = Router::new()
         .route("/", get(landing))
@@ -72,10 +80,18 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/index", get(index))
         .route("/v1/credentials/{id}", get(credential))
         .with_state(state.clone());
+    let limiters =
+        crate::rate_limit::DoorLimiters::new(&state.rate_limits, state.client_addresses.clone());
     let tasks = Arc::new(VtnTasks::new(state));
     artifacts.merge(
         Router::new()
-            .route(TRUST_TASKS_PATH, post(trust_task))
+            .route(
+                TRUST_TASKS_PATH,
+                post(trust_task).layer(axum::middleware::from_fn_with_state(
+                    limiters,
+                    crate::rate_limit::limit,
+                )),
+            )
             .layer(DefaultBodyLimit::max(tasks.max_body_bytes()))
             .with_state(tasks),
     )

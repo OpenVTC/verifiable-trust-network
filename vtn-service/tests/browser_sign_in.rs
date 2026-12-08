@@ -65,6 +65,8 @@ async fn network() -> Net {
         secrets: None,
         messaging: None,
         registry: None,
+        rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     vtn_service::init_dev(&config).unwrap();
     let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
@@ -73,7 +75,10 @@ async fn network() -> Net {
     Net {
         _dir: dir,
         did: state.network.did().to_string(),
-        app: router(state),
+        // As a socket serves it: every request carries a peer address.
+        app: router(state).layer(axum::middleware::from_fn(
+            vti_common::rate_limit::insert_default_connect_info_if_missing,
+        )),
         operator,
     }
 }

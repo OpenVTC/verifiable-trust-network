@@ -120,9 +120,27 @@ pub async fn bind() -> (TlsListener, String) {
     )
 }
 
+/// `app` with the peer address `into_make_service_with_connect_info` would give it, as the
+/// service is served: its Trust Task door is limited per client address, and refuses a request
+/// without one. axum supplies it on a plain TCP listener only, and every peer here is loopback.
+pub fn with_loopback_peer(app: Router) -> Router {
+    app.layer(axum::middleware::from_fn(
+        |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ));
+            next.run(request).await
+        },
+    ))
+}
+
 /// Serve `app` over HTTPS on a fresh port; returns its URL.
 pub async fn serve(app: Router) -> String {
     let (listener, url) = bind().await;
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(listener, with_loopback_peer(app))
+            .await
+            .unwrap()
+    });
     url
 }

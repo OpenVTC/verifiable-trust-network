@@ -4,6 +4,7 @@
 //! `vtn setup --from` once a VTA has minted the identity (VTI-VTN-001). Without `[identity]`
 //! the service runs on a development `did:key` from a seed under `data_dir` (`vtn init`).
 
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,19 @@ pub struct Config {
     /// Address to listen on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// The reverse proxies in front of `listen` whose `X-Forwarded-For` the Trust Task door's
+    /// per-address limit reads (`crate::rate_limit`), as the VTA's and VTC's
+    /// `trust_xff_cidrs`. Empty by default: every request is charged to its TCP peer. The
+    /// header is read only when the TCP peer is inside one of these ranges, walked from the
+    /// right past every listed proxy. A range covering every address (`0.0.0.0/0`, `::/0`) is
+    /// refused at load. Name only proxies that overwrite or append to the header, never a
+    /// layer-4 forwarder.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "vti_common::rate_limit::deserialize_trusted_proxy_cidrs"
+    )]
+    pub trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
     /// Public base URL; status list URLs in issued credentials are built from it.
     pub base_url: String,
     /// Data directory for the store (and the development seed).
@@ -71,6 +85,71 @@ pub struct Config {
     /// records (`docs/trust-registry.md`). Absent: the network sends nothing over DIDComm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messaging: Option<MessagingConfig>,
+    /// How many requests `POST /v1/trust-tasks` takes (`crate::routes`).
+    #[serde(default, skip_serializing_if = "RateLimitsConfig::is_default")]
+    pub rate_limits: RateLimitsConfig,
+}
+
+/// The Trust Task door's rate limits (`POST /v1/trust-tasks`): one per client address, then one
+/// across every client. Each value is at least 1, so neither limit can be turned off by
+/// configuration.
+///
+/// The client is the TCP peer, unless that peer is a proxy named in
+/// [`Config::trust_xff_cidrs`], when it is the client the proxy's `X-Forwarded-For` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitsConfig {
+    /// Requests one address may send back to back.
+    #[serde(default = "default_address_burst")]
+    pub address_burst: NonZeroU32,
+    /// Then one request per this many milliseconds.
+    #[serde(default = "default_address_interval_ms")]
+    pub address_interval_ms: NonZeroU64,
+    /// Requests a second across every client, sustained: a backstop against a flood.
+    #[serde(default = "default_total_per_sec")]
+    pub total_per_sec: NonZeroU32,
+    /// Requests across every client admitted at once after a quiet spell.
+    #[serde(default = "default_total_burst")]
+    pub total_burst: NonZeroU32,
+}
+
+/// The per-address burst unless configured: the VTC's per-address ceiling on its own Trust Task
+/// door before anything is verified (a burst of 120, then one every 250 ms).
+pub const DEFAULT_ADDRESS_BURST: NonZeroU32 = NonZeroU32::new(120).expect("non-zero");
+/// The per-address interval unless configured, in milliseconds.
+pub const DEFAULT_ADDRESS_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(250).expect("non-zero");
+
+fn default_address_burst() -> NonZeroU32 {
+    DEFAULT_ADDRESS_BURST
+}
+
+fn default_address_interval_ms() -> NonZeroU64 {
+    DEFAULT_ADDRESS_INTERVAL_MS
+}
+
+fn default_total_per_sec() -> NonZeroU32 {
+    vti_trust_task_server::http::RequestLimit::DEFAULT.per_sec
+}
+
+fn default_total_burst() -> NonZeroU32 {
+    vti_trust_task_server::http::RequestLimit::DEFAULT.burst
+}
+
+impl Default for RateLimitsConfig {
+    fn default() -> Self {
+        Self {
+            address_burst: DEFAULT_ADDRESS_BURST,
+            address_interval_ms: DEFAULT_ADDRESS_INTERVAL_MS,
+            total_per_sec: default_total_per_sec(),
+            total_burst: default_total_burst(),
+        }
+    }
+}
+
+impl RateLimitsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The network's DIDComm session through its mediator.
