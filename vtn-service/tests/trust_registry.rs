@@ -71,6 +71,7 @@ async fn network_with_admins(
         identity: None,
         secrets: None,
         messaging: None,
+        rate_limits: Default::default(),
         registry,
     };
     config.validate().unwrap();
@@ -627,7 +628,11 @@ async fn records_are_written_as_signed_trust_tasks_over_the_session() {
 
 /// Post a Trust Task document to the router and return the answer.
 async fn post(state: &AppState, doc: &Value) -> Value {
+    // As a socket serves it: every request carries a peer address.
     let res = router(state.clone())
+        .layer(axum::middleware::from_fn(
+            vti_common::rate_limit::insert_default_connect_info_if_missing,
+        ))
         .oneshot(
             Request::builder()
                 .method("POST")

@@ -71,6 +71,7 @@ async fn network_with(visibility: Visibility, relayed: Option<Arc<SessionRegistr
         identity: None,
         secrets: None,
         messaging: None,
+        rate_limits: Default::default(),
         registry: relayed
             .as_ref()
             .map(|r| vtn_service::config::RegistryConfig {
@@ -109,7 +110,11 @@ async fn network_with(visibility: Visibility, relayed: Option<Arc<SessionRegistr
         syncer = Some(s);
     }
     let app = vtn_service::routes::router(state);
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(listener, tls::with_loopback_peer(app))
+            .await
+            .unwrap()
+    });
     Net {
         _dir: dir,
         url,

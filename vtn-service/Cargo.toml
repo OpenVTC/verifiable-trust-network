@@ -51,7 +51,9 @@ vti-specs-core = { workspace = true }
 trust-tasks-rs = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
-vti-common = { workspace = true }
+vti-common = { workspace = true, features = ["rate-limit"] }
+# The Trust Task door's per-address limiter (`rate_limit`), keyed by `vti_common::rate_limit`.
+affinidi-rate-limit = { workspace = true }
 vti-secrets = { workspace = true }
 vta-sdk = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }

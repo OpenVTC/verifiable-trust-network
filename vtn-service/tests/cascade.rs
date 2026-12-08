@@ -175,6 +175,7 @@ async fn live_with(
         secrets: None,
         messaging: None,
         registry: None,
+        rate_limits: Default::default(),
     };
     vtn_service::init_dev(&config).unwrap();
     let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
@@ -182,7 +183,11 @@ async fn live_with(
         .unwrap();
     let did = state.network.did().to_string();
     let app = vtn_service::routes::router(state);
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(listener, tls::with_loopback_peer(app))
+            .await
+            .unwrap()
+    });
     Live {
         _dir: dir,
         url,
@@ -556,7 +561,11 @@ async fn status_server(community: &Identity, revoked: &[u32]) -> String {
             async move { Json(lists.get(&p).cloned().unwrap_or(Value::Null)) }
         }),
     );
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(listener, tls::with_loopback_peer(app))
+            .await
+            .unwrap()
+    });
     url
 }
 

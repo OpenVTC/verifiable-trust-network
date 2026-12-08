@@ -39,6 +39,8 @@ async-trait = "0.1"
 dtg-credentials = "0.17"
 affinidi-secrets-resolver = "0.7"
 vti-common = { version = "0.82", features = ["host-session"] }
+# The per-address limiter on `POST /v1/trust-tasks`, the one the VTA and VTC key their own by.
+affinidi-rate-limit = "0.1.4"
 vti-secrets = "0.55"
 vta-sdk = { version = "0.106", features = ["provision-client", "proof-verify", "didcomm", "tsp"] }
 # `did-webs` stated here, not only inherited from vti-vtn's `resolve` feature: a network

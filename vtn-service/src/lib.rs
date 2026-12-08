@@ -16,6 +16,7 @@ pub mod identity;
 pub mod memberships;
 pub mod messaging;
 pub mod network;
+pub mod rate_limit;
 pub mod registry;
 pub mod rooms;
 pub mod routes;
@@ -130,6 +131,7 @@ pub async fn build_state_with(
         sign_in: config.auth.clone(),
         registry: config.registry.clone(),
         registry_link: None,
+        rate_limits: config.rate_limits.clone(),
     })
 }
 

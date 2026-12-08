@@ -106,6 +106,7 @@ fn test_config(dir: &std::path::Path, name: &str, admins: Vec<String>) -> Config
         secrets: None,
         messaging: None,
         registry: None,
+        rate_limits: Default::default(),
     }
 }
 
@@ -123,7 +124,10 @@ async fn network_with(name: &str, visibility: Visibility, show_counts: bool) -> 
     let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
         .await
         .unwrap();
-    let app = router(state.clone());
+    // As a socket serves it: every request carries a peer address.
+    let app = router(state.clone()).layer(axum::middleware::from_fn(
+        vti_common::rate_limit::insert_default_connect_info_if_missing,
+    ));
     TestNetwork {
         _dir: dir,
         config,
@@ -1096,4 +1100,166 @@ async fn every_task_is_served() {
             assert!(!code.starts_with("unsupported"), "{uri}: {code}");
         }
     }
+}
+
+/// A network whose Trust Task door takes three requests per address, then one a minute, under
+/// a door-wide burst of `total_burst`; served as a socket serves it only when a test says so.
+async fn limited_network(total_burst: u32) -> (tempfile::TempDir, Router) {
+    use std::num::{NonZeroU32, NonZeroU64};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path(), "LIM", vec![]);
+    config.rate_limits = vtn_service::config::RateLimitsConfig {
+        address_burst: NonZeroU32::new(3).unwrap(),
+        address_interval_ms: NonZeroU64::new(60_000).unwrap(),
+        total_per_sec: NonZeroU32::new(1).unwrap(),
+        total_burst: NonZeroU32::new(total_burst).unwrap(),
+    };
+    vtn_service::init_dev(&config).unwrap();
+    let state = vtn_service::build_state_with(&config, Arc::new(VtaKeyResolver::offline()))
+        .await
+        .unwrap();
+    (dir, router(state))
+}
+
+/// `POST /v1/trust-tasks` from `peer` (none: no `ConnectInfo`), with a body the spine refuses
+/// cheaply.
+async fn knock(app: &Router, peer: Option<&str>) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/trust-tasks")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    if let Some(peer) = peer {
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    }
+    app.clone().oneshot(req).await.unwrap()
+}
+
+/// An address within its burst reaches the spine; past it, `429` with `Retry-After` in the
+/// workspace's rate-limit shape, before the spine runs. Another address keeps its own budget,
+/// and an IPv6 client is charged as its `/64`.
+#[tokio::test]
+async fn the_trust_task_door_limits_each_address_on_its_own() {
+    let (_dir, app) = limited_network(1_000).await;
+
+    for _ in 0..3 {
+        // The spine's own refusal of `{}`: the request got through.
+        assert_eq!(
+            knock(&app, Some("192.0.2.1:4000")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let refused = knock(&app, Some("192.0.2.1:4001")).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["x-rate-limit-source"], "vtn");
+    let retry_after: u64 = refused.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(refused.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "rate_limited", "{body}");
+    assert_eq!(body["limiter"], "address", "{body}");
+
+    // Another client is untouched by the first one's flood.
+    for _ in 0..3 {
+        assert_eq!(
+            knock(&app, Some("198.51.100.7:4000")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, Some("198.51.100.7:4000")).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Rotating through one IPv6 /64 buys no fresh budget.
+    for host in 1..=3 {
+        let peer = format!("[2001:db8:1:2::{host}]:4000");
+        assert_eq!(
+            knock(&app, Some(&peer)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, Some("[2001:db8:1:2::ffff]:4000"))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // The `GET` routes are not limited by it.
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+}
+
+/// Across every client the door holds the backstop's burst, refused as the framework's
+/// retryable `unavailable`.
+#[tokio::test]
+async fn the_trust_task_door_holds_every_client_together_to_the_backstop() {
+    let (_dir, app) = limited_network(2).await;
+    for peer in ["192.0.2.1:1", "192.0.2.2:1"] {
+        assert_eq!(
+            knock(&app, Some(peer)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let refused = knock(&app, Some("192.0.2.3:1")).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().contains_key(header::RETRY_AFTER));
+    let body: Value =
+        serde_json::from_slice(&to_bytes(refused.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+}
+
+/// A request with no peer address cannot be charged to anyone, so it is refused.
+#[tokio::test]
+async fn the_trust_task_door_refuses_a_request_with_no_peer_address() {
+    let (_dir, app) = limited_network(1_000).await;
+    assert_eq!(knock(&app, None).await.status(), StatusCode::FORBIDDEN);
+}
+
+/// `[rate_limits]` defaults to the VTC's per-address ceiling and the shared backstop, is not
+/// written out at its defaults, and refuses a zero.
+#[test]
+fn rate_limits_default_and_refuse_zero() {
+    use vtn_service::config::RateLimitsConfig;
+    let defaults = RateLimitsConfig::default();
+    assert_eq!(defaults.address_burst.get(), 120);
+    assert_eq!(defaults.address_interval_ms.get(), 250);
+    assert_eq!(defaults.total_per_sec.get(), 200);
+    assert_eq!(defaults.total_burst.get(), 400);
+    let parsed: RateLimitsConfig = toml::from_str("address_burst = 600").unwrap();
+    assert_eq!(parsed.address_burst.get(), 600);
+    assert_eq!(parsed.address_interval_ms.get(), 250);
+    for zero in [
+        "address_burst",
+        "address_interval_ms",
+        "total_per_sec",
+        "total_burst",
+    ] {
+        assert!(
+            toml::from_str::<RateLimitsConfig>(&format!("{zero} = 0")).is_err(),
+            "{zero} = 0"
+        );
+    }
+    assert!(toml::from_str::<RateLimitsConfig>("burst = 5").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path(), "LIM", vec![]);
+    assert!(!toml::to_string(&config).unwrap().contains("rate_limits"));
 }
