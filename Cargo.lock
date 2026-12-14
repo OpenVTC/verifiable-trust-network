@@ -661,7 +661,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -2210,7 +2209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4335,7 +4334,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "trql-client",
- "trust-tasks-rs 0.44.9",
+ "trust-tasks-rs 0.45.4",
  "uuid",
  "vta-sdk",
  "vti-common",
@@ -6301,7 +6300,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -6865,6 +6864,21 @@ dependencies = [
  "async-trait",
  "chrono",
  "jsonschema",
+ "regress 0.12.0",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "trust-tasks-rs"
+version = "0.45.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74718908b4475c901bde5526f7d2882f116ccf7b6071c52abbc4cd53a43f51eb"
+dependencies = [
+ "async-trait",
+ "chrono",
  "regress 0.12.0",
  "serde",
  "serde_json",
@@ -7576,7 +7590,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-rs 0.44.9",
+ "trust-tasks-rs 0.45.4",
  "uuid",
  "vta-sdk",
  "vti-common",
